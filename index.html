@@ -41,7 +41,8 @@ details summary{cursor:pointer;color:var(--muted)}
 <main>
 <h1>PS5 远程串流 · 网络体检</h1>
 <p class="sub">买盒子、找人配置之前，先测测你家宽带能不能远程玩 PS5、能玩什么画质。测速数据只在两台设备之间直连传输，不经过中转服务器。</p>
-<div id="wx-tip" class="card warn" hidden><strong>你正在微信里打开本页。</strong>微信内置浏览器可能跑不了测试，请点右上角「···」，选「在浏览器打开」后再继续。</div>
+<div id="wx-tip" class="card warn" hidden><strong>你正在微信里打开本页。</strong>微信内置浏览器可能跑不了测试，请点右上角「···」，选「在浏览器打开」后再继续。
+  <div style="margin-top:8px"><button id="wx-go" class="ghost" hidden>仍要在微信里直接测</button></div></div>
 
 <section id="s-role" class="card">
   <h2>这台设备在哪？</h2>
@@ -69,9 +70,12 @@ details summary{cursor:pointer;color:var(--muted)}
       <textarea id="offer-out" readonly></textarea>
       <button id="copy-offer">复制配对码 A</button>
     </details>
-    <p style="margin-top:16px">② 外面那台会生成<strong>配对码 B</strong>，粘贴到这里：</p>
-    <textarea id="answer-in" placeholder="粘贴配对码 B"></textarea>
-    <button id="btn-connect">连接并开始测试</button>
+    <details id="home-manual" open style="margin-top:16px">
+      <summary>② 没自动开始？手动粘贴配对码 B</summary>
+      <p class="hint">外面那台会显示<strong>配对码 B</strong>，复制过来粘贴到这里：</p>
+      <textarea id="answer-in" placeholder="粘贴配对码 B"></textarea>
+      <button id="btn-connect">连接并开始测试</button>
+    </details>
   </div>
 </section>
 
@@ -143,9 +147,11 @@ let connected = false, finished = false, wentHidden = false, wakeLock = null;
 const srflx = [];   // 公网映射候选，用来判断 NAT 类型
 const waiters = {};
 const timers = new Set();
+const cleanups = new Set();       // 测试中断时要立即结束的挂起操作
+const isWx = /MicroMessenger/i.test(navigator.userAgent);
 
 /* ---------- 微信内置浏览器提示 ---------- */
-if (/MicroMessenger/i.test(navigator.userAgent)) $("wx-tip").hidden = false;
+if (isWx) $("wx-tip").hidden = false;
 
 /* ---------- 配对码：压缩 SDP ---------- */
 function slimSdp(sdp) {
@@ -215,7 +221,7 @@ async function copy(id, btn) {
   if (!ok && navigator.clipboard && window.isSecureContext) {
     try { await navigator.clipboard.writeText(ta.value); ok = true; } catch {}
   }
-  const old = btn.textContent;
+  const old = btn.dataset.label ||= btn.textContent;
   btn.textContent = ok ? "已复制" : "复制失败，请长按上面的文本框手动复制";
   setTimeout(() => btn.textContent = old, ok ? 1500 : 4000);
 }
@@ -235,7 +241,8 @@ function newPc() {
 }
 
 /* ---------- 自动回传：经公共 MQTT 服务器中转，内容用二维码里的密钥加密 ---------- */
-const RELAYS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker-cn.emqx.io:8084/mqtt"];
+const RELAYS = ["wss://broker-cn.emqx.io:8084/mqtt", "wss://broker.emqx.io:8084/mqtt"];
+const MAX_MQTT = 16384;           // 配对码密文只有几百字节，超过这个就当异常
 const b64u = bytes => { let s = ""; bytes.forEach(b => s += String.fromCharCode(b)); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
 const unb64u = t => { t = t.replace(/-/g, "+").replace(/_/g, "/"); return Uint8Array.from(atob(t + "===".slice((t.length + 3) % 4)), c => c.charCodeAt(0)); };
 const rand = n => crypto.getRandomValues(new Uint8Array(n));
@@ -244,62 +251,82 @@ function mqttConnect(url) {
   const len = n => { const o = []; do { let d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; o.push(d); } while (n > 0); return o; };
   const pkt = (h, vh, pl) => new Uint8Array([h, ...len(vh.length + pl.length), ...vh, ...pl]);
   return new Promise((resolve, reject) => {
-    let ws;
+    let ws, ready = false, ka;
     try { ws = new WebSocket(url, "mqtt"); } catch (e) { return reject(e); }
     ws.binaryType = "arraybuffer";
-    const handlers = {}; let buf = new Uint8Array(0), ka;
+    const handlers = {}; let buf = new Uint8Array(0);
     const client = {
-      sub(topic, fn) { handlers[topic] = fn; ws.send(pkt(0x82, [0, 1], [...enc(topic), 0])); },
+      sub(topic, fn) { handlers[topic] = fn; if (ws.readyState === 1) ws.send(pkt(0x82, [0, 1], [...enc(topic), 0])); },
       pub(topic, bytes) { if (ws.readyState === 1) ws.send(pkt(0x30, enc(topic), [...bytes])); },
+      alive() { return ws.readyState === 1; },
       close() { clearInterval(ka); try { ws.close(); } catch {} }
     };
-    const t = setTimeout(() => { client.close(); reject(new Error("timeout")); }, 8000);
-    ws.onerror = () => { clearTimeout(t); reject(new Error("ws error")); };
-    ws.onclose = () => clearInterval(ka);
-    ws.onopen = () => ws.send(pkt(0x10, [...enc("MQTT"), 4, 2, 0, 60], enc("sc" + b64u(rand(9)))));
+    const t = setTimeout(() => bail(new Error("timeout")), 5000);
+    function bail(err) { if (ready) return client.close(); ready = true; clearTimeout(t); client.close(); reject(err); }
+    ws.onerror = () => bail(new Error("ws error"));
+    ws.onclose = () => { clearInterval(ka); if (!ready) bail(new Error("closed")); };
+    const id = [...rand(8)].map(b => b.toString(16).padStart(2, "0")).join("");
+    ws.onopen = () => ws.send(pkt(0x10, [...enc("MQTT"), 4, 2, 0, 60], enc("sc" + id)));
     ws.onmessage = e => {
-      const nb = new Uint8Array(e.data), m = new Uint8Array(buf.length + nb.length);
-      m.set(buf); m.set(nb, buf.length); buf = m;
+      if (!(e.data instanceof ArrayBuffer)) return;
+      const nb = new Uint8Array(e.data);
+      if (buf.length + nb.length > MAX_MQTT) return bail(new Error("too big"));
+      const m = new Uint8Array(buf.length + nb.length); m.set(buf); m.set(nb, buf.length); buf = m;
       for (;;) {                                    // 一个 WebSocket 帧里可能有半个或多个 MQTT 包
         let i = 1, n = 0, mul = 1, d;
-        do { if (i >= buf.length) return; d = buf[i++]; n += (d & 127) * mul; mul *= 128; } while (d & 128);
+        do {
+          if (i >= buf.length) return;
+          if (i > 4) return bail(new Error("bad length"));   // 剩余长度最多 4 字节
+          d = buf[i++]; n += (d & 127) * mul; mul *= 128;
+        } while (d & 128);
+        if (n > MAX_MQTT) return bail(new Error("too big"));
         if (buf.length < i + n) return;
-        const type = buf[0] >> 4, body = buf.slice(i, i + n);
+        const hdr = buf[0], type = hdr >> 4, qos = (hdr >> 1) & 3, body = buf.slice(i, i + n);
         buf = buf.slice(i + n);
         if (type === 2) {                           // CONNACK
-          clearTimeout(t);
-          if (body[1] !== 0) { client.close(); return reject(new Error("refused")); }
+          if (ready) continue;
+          if (body.length < 2 || body[1] !== 0) return bail(new Error("refused"));
+          ready = true; clearTimeout(t);
           ka = setInterval(() => ws.readyState === 1 && ws.send(new Uint8Array([0xC0, 0])), 30000);
           resolve(client);
-        } else if (type === 3) {                    // PUBLISH（QoS 0，没有包序号）
-          const tl = (body[0] << 8) | body[1];
+        } else if (type === 3 && body.length >= 2) {   // PUBLISH
+          const tl = (body[0] << 8) | body[1], start = 2 + tl + (qos ? 2 : 0);   // QoS>0 时多 2 字节包序号
+          if (start > body.length) continue;
           const topic = new TextDecoder().decode(body.slice(2, 2 + tl));
-          handlers[topic] && handlers[topic](body.slice(2 + tl));
+          if (handlers[topic]) handlers[topic](body.slice(start));
         }
       }
     };
   });
 }
-async function openRelay(room, keyBytes, onMsg) {
-  const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+// 两个服务器同时连，谁先连上先用谁，不互相等
+function openRelay(room, keyBytes, onMsg) {
   const topic = "stream-check/v1/" + room;
-  const clients = (await Promise.allSettled(RELAYS.map(mqttConnect)))
-    .filter(r => r.status === "fulfilled").map(r => r.value);
-  if (onMsg) clients.forEach(c => c.sub(topic, async bytes => {
+  const clients = []; let closed = false, pending = RELAYS.length, resolveReady;
+  const ready = new Promise(r => resolveReady = r);   // 第一个连上 → true；全部失败 → false
+  const keyP = crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+  keyP.catch(() => resolveReady(false));
+  const handle = async bytes => {
+    if (closed || bytes.length < 29 || bytes.length > 8192) return;
     try {
-      const plain = await crypto.subtle.decrypt({name: "AES-GCM", iv: bytes.slice(0, 12)}, key, bytes.slice(12));
-      onMsg(new TextDecoder().decode(plain));
+      const plain = await crypto.subtle.decrypt({name: "AES-GCM", iv: bytes.slice(0, 12)}, await keyP, bytes.slice(12));
+      if (!closed) onMsg(new TextDecoder().decode(plain));
     } catch {}                                      // 不是用这把密钥加密的，忽略
-  }));
+  };
+  RELAYS.forEach(url => mqttConnect(url).then(c => {
+    if (closed) return c.close();
+    clients.push(c); c.sub(topic, handle); resolveReady(true);
+  }, () => { if (--pending === 0) resolveReady(false); }));
   return {
-    ok: clients.length > 0,
+    ready,
+    alive: () => clients.some(c => c.alive()),
     async send(text) {
       const iv = rand(12);
-      const ct = new Uint8Array(await crypto.subtle.encrypt({name: "AES-GCM", iv}, key, new TextEncoder().encode(text)));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({name: "AES-GCM", iv}, await keyP, new TextEncoder().encode(text)));
       const msg = new Uint8Array(12 + ct.length); msg.set(iv); msg.set(ct, 12);
-      clients.forEach(c => c.pub(topic, msg));
+      if (!closed) clients.forEach(c => c.pub(topic, msg));
     },
-    close() { clients.forEach(c => c.close()); }
+    close() { closed = true; clients.forEach(c => c.close()); }
   };
 }
 let relay = null;
@@ -308,6 +335,13 @@ let relay = null;
 $("btn-home").onclick = async () => {
   $("btn-home").disabled = $("btn-away").disabled = true;
   role = "home"; $("s-role").hidden = true; $("s-home").hidden = false;
+  const online = /^https?:$/.test(location.protocol) && window.crypto && crypto.subtle;
+  const room = online ? b64u(rand(9)) : "", keyBytes = online ? rand(16) : null;
+  if (online) relay = openRelay(room, keyBytes, text => {   // 和收集网络同时进行
+    if (text === "ACK") return;
+    if (answered) { relay && relay.send("ACK").catch(() => {}); return; }   // 外面在重发，说明没收到确认
+    applyAnswer(text);
+  });
   try {
     newPc();
     ctl = pc.createDataChannel("ctl");
@@ -319,8 +353,6 @@ $("btn-home").onclick = async () => {
   } catch (err) { return fatal("这个浏览器不支持点对点连接（WebRTC），请换用新版 Chrome / Safari / Edge。"); }
   const codeA = await pack("A", pc.localDescription);
   $("offer-out").value = codeA;
-  const online = /^https?:$/.test(location.protocol) && window.crypto && crypto.subtle;
-  const room = online ? b64u(rand(9)) : "", keyBytes = online ? rand(16) : null;
   let qrOk = true;
   try { drawQr($("offer-qr"), online ? location.origin + location.pathname + "#" + codeA + "." + room + "." + b64u(keyBytes) : codeA); }
   catch { qrOk = false; $("offer-qr").hidden = true; $("offer-fallback").open = true; }
@@ -332,9 +364,13 @@ $("btn-home").onclick = async () => {
   $("home-gather").textContent = "探测完成。";
   $("home-offer").hidden = false;
   if (online && qrOk) {
-    relay = await openRelay(room, keyBytes, code => applyAnswer(code));
-    if (!relay.ok && !answered) $("qr-hint").textContent = "扫码后会直接打开本工具。自动回传连不上，需要把外面那台显示的配对码 B 手动粘贴到下面。" + udpWarn;
-  }
+    $("home-manual").open = false;
+    relay.ready.then(ok => {
+      if (ok || answered || finished) return;
+      $("qr-hint").textContent = "扫码后会直接打开本工具。自动回传连不上，需要把外面那台显示的配对码 B 手动粘贴到下面。" + udpWarn;
+      $("home-manual").open = true;
+    });
+  } else if (relay) { relay.close(); relay = null; }
 };
 $("copy-offer").onclick = e => copy("offer-out", e.target);
 
@@ -355,6 +391,7 @@ async function applyAnswer(code, manual) {
     if (manual) alert("配对码 B 不对：" + err.message);
     return;
   }
+  if (relay) relay.send("ACK").catch(() => {});        // 告诉外面那台：收到了，别再重发
   $("btn-connect").textContent = "正在打洞连接……";
   $("home-gather").textContent = manual ? "已收到配对码 B，正在连接……" : "外面那台已自动回传配对码，正在连接……";
   later(() => { if (!connected) fail("p2p"); }, 25000);
@@ -366,10 +403,32 @@ $("btn-away").onclick = () => {
   $("btn-home").disabled = $("btn-away").disabled = true;
   role = "away"; $("s-role").hidden = true; $("s-away").hidden = false;
 };
-let relayInfo = null;
+let relayInfo = null, gotAck = false;
+$("offer-in").addEventListener("input", () => { relayInfo = null; });   // 改成手动粘贴的新码，旧房间作废
+function parseRelay(text) {
+  const [, room, key] = text.slice(text.indexOf("#") + 1).split(".");
+  return room && key && /^[A-Za-z0-9_-]{8,32}$/.test(room) && /^[A-Za-z0-9_-]{22}$/.test(key) ? {room, key} : null;
+}
+function awayManual(msg) {
+  if (connected || finished) return;
+  $("away-wait").textContent = msg;
+  $("away-manual").hidden = false;
+  $("away-fallback").open = true;
+}
 $("btn-answer").onclick = async () => {
   if ($("btn-answer").disabled) return;
   $("btn-answer").disabled = true;
+  const raw = $("offer-in").value.trim();
+  if (!relayInfo && raw.includes("#A")) relayInfo = parseRelay(raw);   // 粘贴了带房间号的整段链接
+  if (relayInfo && window.crypto && crypto.subtle && !relay) {
+    try {
+      relay = openRelay(relayInfo.room, unb64u(relayInfo.key), text => {
+        if (text !== "ACK" || gotAck) return;
+        gotAck = true;
+        if (!connected && !finished) $("away-wait").textContent = "家里那台已收到配对码，正在连接……";
+      });
+    } catch { relay = null; }
+  }
   let offer;
   try { offer = await unpack("A", $("offer-in").value); }
   catch (err) { $("btn-answer").disabled = false; return alert("配对码 A 不对：" + err.message); }
@@ -386,6 +445,7 @@ $("btn-answer").onclick = async () => {
     await waitGathering(pc, 6000);
   } catch (err) {
     if (pc) pc.close();
+    if (relay) { relay.close(); relay = null; }
     $("btn-answer").disabled = false; $("away-status").textContent = "";
     return alert("配对码 A 用不了（可能已过期或不完整），请让家里那台重新生成。");
   }
@@ -393,31 +453,37 @@ $("btn-answer").onclick = async () => {
   const codeB = await pack("B", pc.localDescription);
   $("answer-out").value = codeB;
   $("away-answer").hidden = false;
-  if (relayInfo && window.crypto && crypto.subtle) {
-    $("away-wait").textContent = "正在自动发回家里那台……";
-    relay = await openRelay(relayInfo.room, unb64u(relayInfo.key));
-    if (relay.ok) {
-      if (!connected) $("away-wait").textContent = "已自动发回家里那台，稍等就会开始测试。20 秒还没动静，再手动复制配对码 B 发过去。";
-      $("away-manual").hidden = true;
-      $("away-fallback").open = false;
-      let tries = 0;
-      const resend = () => { if (connected || finished) return; relay.send(codeB); if (++tries < 20) later(resend, 3000); };
-      resend();                                     // 家里那台可能还没订阅好，隔 3 秒重发，最多 1 分钟
-    } else {
-      $("away-wait").textContent = "自动回传连不上，请手动复制配对码 B 发给家里那台。";
-    }
+  if (relay) {
+    if (!gotAck) $("away-wait").textContent = "正在自动发回家里那台……";
+    $("away-manual").hidden = true;
+    $("away-fallback").open = false;
+    let tries = 0, pushT;
+    const push = () => {                            // 家里那台可能还没订阅好，隔 3 秒重发，直到收到确认
+      if (connected || finished || gotAck || !relay) return stop(pushT);
+      if (relay.alive()) relay.send(codeB).catch(() => {});
+      if (++tries >= 20) stop(pushT);
+    };
+    pushT = every(push, 3000);
+    relay.ready.then(ok => ok ? push() : awayManual("自动回传连不上，请手动复制配对码 B 发给家里那台。"));
+    later(() => { if (!gotAck) awayManual("家里那台还没收到配对码，请手动复制配对码 B 发过去，在那边粘贴。"); }, 12000);
   } else {
     $("away-wait").textContent = "把配对码 B 发给家里那台后，请尽快在那边粘贴（最好 20 秒内），等太久连接会过期。";
   }
 };
 $("copy-answer").onclick = e => copy("answer-out", e.target);
-if (location.hash.startsWith("#A")) {
-  const [code, room, key] = location.hash.slice(1).split(".");
-  if (room && key) relayInfo = {room, key};
+function startFromHash() {
+  const code = location.hash.slice(1).split(".")[0];
+  relayInfo = parseRelay(location.hash);
   history.replaceState(null, "", location.pathname);   // 防止刷新后重复使用旧配对码
   $("btn-away").click();
   $("offer-in").value = code;
   $("btn-answer").click();
+}
+if (location.hash.startsWith("#A")) {
+  if (isWx) {                    // 微信里先别动：用户切到浏览器时要带着完整链接
+    $("wx-go").hidden = false;
+    $("wx-go").onclick = () => { $("wx-tip").hidden = true; startFromHash(); };
+  } else startFromHash();
 }
 
 /* ---------- 控制通道 ---------- */
@@ -434,6 +500,7 @@ async function onOpen() {
   $("s-home").hidden = true; $("s-away").hidden = true; $("s-test").hidden = false;
   keepAwake();
   const path = await describePath();
+  if (finished) return;
   $("conn-info").innerHTML = path.html;
   if (role === "home") runTest(path).catch(() => { if (!finished) fail("closed"); });
   else $("progress").textContent = "已连接，家里那台正在往这边推流……";
@@ -452,7 +519,10 @@ function every(fn, ms) { const t = setInterval(fn, ms); timers.add(t); return t;
 function stop(t) { clearInterval(t); clearTimeout(t); timers.delete(t); }
 
 async function keepAwake() {
-  try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
+  try {
+    const l = await navigator.wakeLock.request("screen");
+    if (finished) l.release(); else wakeLock = l;
+  } catch {}
 }
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden" && connected && !finished) {
@@ -508,8 +578,9 @@ async function runTest(path) {
 async function measureRtt(n) {
   const arr = [];
   for (let i = 0; i < n; i++) {
+    if (finished) throw new Error("stopped");
     const t0 = now(); send({t: "ping", i});
-    try { await waitMsg("pong", i, 3000); arr.push(now() - t0); } catch {}
+    try { await waitMsg("pong", i, 3000); arr.push(now() - t0); } catch { if (finished) throw new Error("stopped"); }
     await sleep(100);
   }
   if (!arr.length) throw new Error("no pong");
@@ -530,7 +601,11 @@ async function runStep(i, mbps) {
     const id = pingId++, s = now(); send({t: "ping", i: id});
     waitMsg("pong", id, 3000).then(() => { if (!stepOver) loadedRtt.push(now() - s); }, () => {});
   }, 500);
+  const buf = new ArrayBuffer(PKT), view = new DataView(buf);   // 复用一个缓冲区，send 时浏览器会复制
+  let release;
   await new Promise(done => {
+    release = done;
+    cleanups.add(done);
     const timer = every(() => {
       if (finished) { stop(timer); return done(); }
       const el = performance.now() - t0;
@@ -539,8 +614,7 @@ async function runStep(i, mbps) {
         let ok = false;
         if (data.readyState === "open" && data.bufferedAmount <= high) {
           try {
-            const buf = new ArrayBuffer(PKT), v = new DataView(buf);
-            v.setUint32(0, i); v.setUint32(4, seq); v.setFloat64(8, now());
+            view.setUint32(0, i); view.setUint32(4, seq); view.setFloat64(8, now());
             data.send(buf); ok = true;
           } catch {}
         }
@@ -550,6 +624,8 @@ async function runStep(i, mbps) {
       if (seq >= total) { stop(timer); done(); }
     }, 5);
   });
+  cleanups.delete(release);
+
   stop(pinger);
   if (finished) return {};
   send({t: "end", i, total, sent, blocked});
@@ -604,9 +680,11 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;",
 function addRow(r) {
   const mbps = num(r.mbps), delivered = num(r.delivered), loss = num(r.netLoss, 1), q95 = r.q95 == null ? null : num(r.q95);
   const stable = r.stable === true;
-  const cls = stable ? "ok" : (loss > 0.1 || delivered < mbps * 0.7 ? "bad" : "warn");
+  const dCls = delivered >= mbps * 0.93 ? "ok" : delivered >= mbps * 0.7 ? "warn" : "bad";
+  const lCls = loss <= 0.02 ? "ok" : loss <= 0.1 ? "warn" : "bad";
+  const qCls = q95 == null ? "" : q95 <= 50 ? "" : "warn";
   const tr = document.createElement("tr");
-  tr.innerHTML = `<td>${mbps} Mbps</td><td>${delivered.toFixed(1)} Mbps</td><td class="${cls}">${(loss * 100).toFixed(1)}%</td><td>${q95 == null ? "-" : q95.toFixed(0) + " ms"}</td><td class="${cls}">${stable ? "稳定" : "不稳"}</td>`;
+  tr.innerHTML = `<td>${mbps} Mbps</td><td class="${dCls}">${delivered.toFixed(1)} Mbps</td><td class="${lCls}">${(loss * 100).toFixed(1)}%</td><td class="${qCls}">${q95 == null ? "-" : q95.toFixed(0) + " ms"}</td><td class="${stable ? "ok" : "bad"}">${stable ? "稳定" : "不稳"}</td>`;
   document.querySelector("#steps tbody").appendChild(tr);
 }
 
@@ -615,7 +693,7 @@ const NAT_TEXT = {
   multiip: ["检测到多个公网出口 IP（多线宽带、运营商大内网，或开着代理），打洞可能困难", "warn"],
   sym: ["对称型 NAT，打洞困难，远程串流大概率需要端口映射或中继", "bad"],
   symq: ["疑似对称型 NAT（这台设备有多个网卡时可能误判），以上面能否连上为准", "warn"],
-  cone: ["锥形 NAT，打洞条件正常（参考）", "ok"]
+  cone: ["没发现对称型 NAT，打洞条件正常（参考）", "ok"]
 };
 function natVerdict() {
   // 同一个本地端口向多台 STUN 服务器探测，映射出的公网端口不一样 = 对称型 NAT
@@ -656,7 +734,7 @@ function advice(maxStable) {
   else { level = "540p 30 帧"; cls = "warn"; tip = `PXPlay / chiaki-ng 码率填 ${kbps} kbps，开 HEVC。能玩，但画质一般，适合慢节奏游戏。`; }
   const official = maxStable === 0 ? "" : maxStable < 5
     ? "官方 PS Remote Play 要求上行至少 5 Mbps，这条线路用官方 App 很可能连不上或很糊，建议用 PXPlay / chiaki-ng 手动设低码率。"
-    : `官方 PS Remote Play 连 PS5 时画质默认自动调节；如果卡，到设置里把分辨率限到“${level.split(" ")[0]}”或更低。`;
+    : `官方 PS Remote Play 连 PS5 时画质默认自动调节；如果卡，到设置里把分辨率限到“${level.startsWith("1080p") ? "720p" : level.split(" ")[0]}”或更低。`;
   return {rec, kbps, level, tip, cls, official};
 }
 
@@ -669,7 +747,7 @@ function showResult(raw) {
     maxStable: num(raw.maxStable), peak: num(raw.peak), rtt0: num(raw.rtt0),
     rttLoaded: raw.rttLoaded == null ? null : num(raw.rttLoaded),
     lan: raw.lan === true, hidden: raw.hidden === true || wentHidden,
-    nat: {code: raw.nat && NAT_TEXT[raw.nat.code] ? raw.nat.code : "none", ip: raw.nat && typeof raw.nat.ip === "string" ? raw.nat.ip : null}
+    nat: {code: raw.nat && Object.prototype.hasOwnProperty.call(NAT_TEXT, raw.nat.code) ? raw.nat.code : "none", ip: raw.nat && typeof raw.nat.ip === "string" ? raw.nat.ip : null}
   };
   const [natText, natCls] = NAT_TEXT[s.nat.code];
   $("progress").textContent = "测试完成。";
@@ -710,6 +788,7 @@ function showResult(raw) {
 
 function stopAll() {
   timers.forEach(t => { clearInterval(t); clearTimeout(t); }); timers.clear();
+  cleanups.forEach(f => f()); cleanups.clear();
   Object.values(waiters).forEach(w => w.rej(new Error("stopped")));
   if (relay) { relay.close(); relay = null; }
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
