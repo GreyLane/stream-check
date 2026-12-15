@@ -40,7 +40,8 @@ details summary{cursor:pointer;color:var(--muted)}
 <body>
 <main>
 <h1>PS5 远程串流 · 网络体检</h1>
-<p class="sub">买盒子、找人配置之前，先测测你家宽带能不能远程玩 PS5、能玩什么画质。测试数据只在两台设备之间直接传，不经过服务器。</p>
+<p class="sub">买盒子、找人配置之前，先测测你家宽带能不能远程玩 PS5、能玩什么画质。测速数据只在两台设备之间直连传输，不经过中转服务器。</p>
+<div id="wx-tip" class="card warn" hidden><strong>你正在微信里打开本页。</strong>微信内置浏览器可能跑不了测试，请点右上角「···」，选「在浏览器打开」后再继续。</div>
 
 <section id="s-role" class="card">
   <h2>这台设备在哪？</h2>
@@ -59,9 +60,10 @@ details summary{cursor:pointer;color:var(--muted)}
   <h2>家里这台</h2>
   <div id="home-gather" class="status">正在探测家里网络……</div>
   <div id="home-offer" hidden>
-    <p>① 用外面那台手机<strong>扫这个二维码</strong>（微信扫一扫或相机都行）：</p>
+    <p>① 用外面那台手机的<strong>相机或浏览器扫这个二维码</strong>（用微信扫的话，打开后请点右上角选「在浏览器打开」）：</p>
     <div class="qr"><canvas id="offer-qr"></canvas><div class="hint" id="qr-hint"></div></div>
-    <details>
+    <p class="hint">二维码里有你家的临时网络地址，只给自己的设备扫，别截图发到群里。</p>
+    <details id="offer-fallback">
       <summary>扫不了？改用复制配对码 A</summary>
       <p class="hint">把下面这串文字发到外面那台（微信发给自己即可），在那边点“我在外面”后粘贴。</p>
       <textarea id="offer-out" readonly></textarea>
@@ -78,6 +80,7 @@ details summary{cursor:pointer;color:var(--muted)}
   <p>粘贴家里那台显示的<strong>配对码 A</strong>：</p>
   <textarea id="offer-in" placeholder="粘贴配对码 A"></textarea>
   <button id="btn-answer">生成配对码 B</button>
+  <p class="status" id="away-status"></p>
   <div id="away-answer" hidden>
     <p class="status" id="away-wait" style="margin-top:16px">等待家里那台连接……</p>
     <div id="away-manual">
@@ -93,7 +96,7 @@ details summary{cursor:pointer;color:var(--muted)}
 
 <section id="s-test" class="card" hidden>
   <h2 id="test-title">测试中</h2>
-  <p class="hint">两台设备都保持本页在前台、不要锁屏。整个测试约 1 分钟，外面那台最多消耗约 60 MB 流量。</p>
+  <p class="hint">两台设备都保持本页在前台、不要锁屏，也不要切到别的 App。整个测试约 1 分钟，外面那台最多消耗约 70 MB 流量。</p>
   <div id="conn-info"></div>
   <div class="bar"><i id="bar"></i></div>
   <div id="progress" class="status"></div>
@@ -109,9 +112,10 @@ details summary{cursor:pointer;color:var(--muted)}
   <ul>
     <li>PS5 远程串流时，画面从家里 PS5 往外传，<strong>瓶颈几乎总是家里宽带的上行</strong>。很多宽带下行几百兆，上行只有几兆到二三十兆。</li>
     <li>本页从家里那台往外面那台，按 2、4、6…30 Mbps 逐档推送模拟视频流，看每档能不能稳定送达，找出“最高稳定码率”。</li>
+    <li>浏览器测速自带拥塞控制，网络有零星丢包时会主动降速，所以在 4G/5G 信号一般的地方，结果可能比 PS5 实际能跑的略保守。</li>
     <li>扫码配对时，外面那台会把配对码经公共消息服务器（EMQX）自动发回家里那台。内容用二维码里的一次性密钥加密，服务器看不到。连上之后，测试数据只在两台设备之间直接传。</li>
-    <li>两台设备点对点直连，和 PS5 串流打洞走的是同一类路径。如果这里都连不上，PS5 远程串流大概率也直连不上，需要端口映射或组网工具。</li>
-    <li>结果仅供参考：家里那台如果用 Wi‑Fi，信号差也会拉低结果；PS5 本身最好插网线。官方 PS Remote Play 只能选分辨率，不能手动设码率；第三方客户端 PXPlay、chiaki-ng 可以。</li>
+    <li>两台设备点对点直连，和 PS5 串流打洞走的是同一类路径。如果这里都连不上，PS5 远程串流大概率也直连不上，需要端口映射或组网工具。例外：家里路由器开了 UPnP 并且有公网 IP 时，PS5 能自动开端口，可能比这里更容易连上。</li>
+    <li>结果仅供参考：家里那台如果用 Wi‑Fi，信号差也会拉低结果；PS5 本身最好插网线。官方 PS Remote Play 连 PS5 时画质自动调节，只能限制分辨率和选帧率，不能手动设码率；第三方客户端 PXPlay、chiaki-ng 可以手动设码率（单位是 kbps，比如 6 Mbps 填 6000）。</li>
   </ul>
 </details>
 </main>
@@ -128,15 +132,20 @@ const ICE_SERVERS = [
   {urls: "stun:stun.hitv.com:3478"}
 ];
 const PKT = 1200;                 // 每个模拟视频包的字节数
-const HIGH_WATER = 64 * 1024;     // 发送缓冲超过这个就视为“发不出去”
-const STEPS = [2, 4, 6, 8, 10, 15, 20, 30];
+const STEPS = [2, 4, 6, 8, 10, 12, 15, 20, 30];
 const STEP_MS = 5000;
 const now = () => performance.timeOrigin + performance.now();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const num = (v, d = 0) => Number.isFinite(+v) ? +v : d;      // 对端发来的数据只当数字用
 
 let pc, ctl, data, role, remoteIps = [];
+let connected = false, finished = false, wentHidden = false, wakeLock = null;
 const srflx = [];   // 公网映射候选，用来判断 NAT 类型
 const waiters = {};
+const timers = new Set();
+
+/* ---------- 微信内置浏览器提示 ---------- */
+if (/MicroMessenger/i.test(navigator.userAgent)) $("wx-tip").hidden = false;
 
 /* ---------- 配对码：压缩 SDP ---------- */
 function slimSdp(sdp) {
@@ -163,27 +172,30 @@ function drawQr(canvas, text) {
   for (let r = 0; r < n; r++) for (let c = 0; c < n; c++)
     if (q.isDark(r, c)) g.fillRect(pad + c * cell, pad + r * cell, cell, cell);
 }
+// 配对码第二位：0 = 不压缩，1 = deflate-raw（旧版生成的码），2 = deflate（兼容 Chrome 80+）
+async function zip(bytes, fmt, inverse) {
+  const s = new Blob([bytes]).stream().pipeThrough(inverse ? new DecompressionStream(fmt) : new CompressionStream(fmt));
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
 async function pack(prefix, desc) {
-  const text = JSON.stringify({t: desc.type, s: slimSdp(desc.sdp)});
-  let bytes = new TextEncoder().encode(text), z = "0";
-  if (window.CompressionStream) {
-    const cs = new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate-raw"));
-    bytes = new Uint8Array(await new Response(cs).arrayBuffer()); z = "1";
-  }
+  let bytes = new TextEncoder().encode(JSON.stringify({t: desc.type, s: slimSdp(desc.sdp)})), z = "0";
+  try { bytes = await zip(bytes, "deflate"); z = "2"; } catch {}   // 不支持压缩就发原文，码长一点
   let bin = ""; bytes.forEach(b => bin += String.fromCharCode(b));
   return prefix + z + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 async function unpack(prefix, code) {
   code = code.replace(/\s+/g, "");
+  if (code.includes("#")) code = code.slice(code.indexOf("#") + 1);   // 粘贴了整段链接
+  code = code.split(".")[0];
   if (!code.startsWith(prefix)) throw new Error(prefix === "A" ? "这不是配对码 A（应以 A 开头）" : "这不是配对码 B（应以 B 开头）");
   const z = code[1], b64 = code.slice(2).replace(/-/g, "+").replace(/_/g, "/");
   let bytes = Uint8Array.from(atob(b64 + "===".slice((b64.length + 3) % 4)), c => c.charCodeAt(0));
-  if (z === "1") {
-    if (!window.DecompressionStream) throw new Error("这个浏览器太旧，请换用新版 Chrome / Safari / Edge");
-    const ds = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-    bytes = new Uint8Array(await new Response(ds).arrayBuffer());
+  if (z === "1" || z === "2") {
+    try { bytes = await zip(bytes, z === "1" ? "deflate-raw" : "deflate", true); }
+    catch { throw new Error("这个浏览器太旧，解不开配对码。请换用新版 Chrome / Safari / Edge"); }
   }
   const o = JSON.parse(new TextDecoder().decode(bytes));
+  if (!o || typeof o.s !== "string") throw new Error("配对码内容不完整");
   return {type: o.t, sdp: o.s};
 }
 function waitGathering(pc, maxMs) {
@@ -196,9 +208,16 @@ function waitGathering(pc, maxMs) {
   });
 }
 async function copy(id, btn) {
-  const ta = $(id); ta.select();
-  try { await navigator.clipboard.writeText(ta.value); } catch { document.execCommand("copy"); }
-  const old = btn.textContent; btn.textContent = "已复制"; setTimeout(() => btn.textContent = old, 1500);
+  const ta = $(id);
+  ta.focus(); ta.select(); ta.setSelectionRange(0, ta.value.length);
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch {}          // 先同步复制，iOS 需要还在点击手势里
+  if (!ok && navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(ta.value); ok = true; } catch {}
+  }
+  const old = btn.textContent;
+  btn.textContent = ok ? "已复制" : "复制失败，请长按上面的文本框手动复制";
+  setTimeout(() => btn.textContent = old, ok ? 1500 : 4000);
 }
 
 function newPc() {
@@ -210,7 +229,7 @@ function newPc() {
     srflx.push({ip: c.address, port: c.port, base});
   });
   pc.addEventListener("connectionstatechange", () => {
-    if (pc.connectionState === "failed") fail("p2p");
+    if (pc.connectionState === "failed") fail(connected ? "closed" : "p2p");
   });
   return pc;
 }
@@ -287,66 +306,90 @@ let relay = null;
 
 /* ---------- 家里这台：发起方、发送方 ---------- */
 $("btn-home").onclick = async () => {
+  $("btn-home").disabled = $("btn-away").disabled = true;
   role = "home"; $("s-role").hidden = true; $("s-home").hidden = false;
-  newPc();
-  ctl = pc.createDataChannel("ctl");
-  data = pc.createDataChannel("data", {ordered: false, maxRetransmits: 0});
-  data.binaryType = "arraybuffer";
-  setupCtl();
-  await pc.setLocalDescription(await pc.createOffer());
-  await waitGathering(pc, 6000);
+  try {
+    newPc();
+    ctl = pc.createDataChannel("ctl");
+    data = pc.createDataChannel("data", {ordered: false, maxRetransmits: 0});
+    data.binaryType = "arraybuffer";
+    setupCtl();
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitGathering(pc, 6000);
+  } catch (err) { return fatal("这个浏览器不支持点对点连接（WebRTC），请换用新版 Chrome / Safari / Edge。"); }
   const codeA = await pack("A", pc.localDescription);
   $("offer-out").value = codeA;
   const online = /^https?:$/.test(location.protocol) && window.crypto && crypto.subtle;
-  const room = b64u(rand(9)), keyBytes = rand(16);
-  drawQr($("offer-qr"), online ? location.origin + location.pathname + "#" + codeA + "." + room + "." + b64u(keyBytes) : codeA);
-  const hint = online
-    ? "扫码后会直接打开本工具，配对会自动完成。"
+  const room = online ? b64u(rand(9)) : "", keyBytes = online ? rand(16) : null;
+  let qrOk = true;
+  try { drawQr($("offer-qr"), online ? location.origin + location.pathname + "#" + codeA + "." + room + "." + b64u(keyBytes) : codeA); }
+  catch { qrOk = false; $("offer-qr").hidden = true; $("offer-fallback").open = true; }
+  const hint = !qrOk ? "配对码太长，生成不了二维码，请用下面的复制方式。"
+    : online ? "用手机相机或浏览器扫码，会直接打开本工具，配对自动完成。"
     : "当前是本地打开的页面：扫码得到的是一串文字，复制后到外面那台点“我在外面”粘贴。";
   const udpWarn = srflx.length ? "" : " ⚠ 没探测到公网映射，这个网络可能限制了 UDP，连接大概率会失败。";
   $("qr-hint").textContent = hint + udpWarn;
   $("home-gather").textContent = "探测完成。";
   $("home-offer").hidden = false;
-  if (online) {
+  if (online && qrOk) {
     relay = await openRelay(room, keyBytes, code => applyAnswer(code));
-    if (!relay.ok) $("qr-hint").textContent = "扫码后会直接打开本工具。自动回传连不上，需要把外面那台显示的配对码 B 手动粘贴到下面。" + udpWarn;
+    if (!relay.ok && !answered) $("qr-hint").textContent = "扫码后会直接打开本工具。自动回传连不上，需要把外面那台显示的配对码 B 手动粘贴到下面。" + udpWarn;
   }
 };
 $("copy-offer").onclick = e => copy("offer-out", e.target);
+
 let answered = false;
 async function applyAnswer(code, manual) {
-  if (answered) return;
+  if (answered || finished) return;
   let ans;
   try { ans = await unpack("B", code); }
   catch (err) { if (manual) alert("配对码 B 不对：" + err.message); return; }
   if (answered) return;
   answered = true;
+  $("btn-connect").disabled = true;
   $("answer-in").value = code;
   remoteIps = sdpIps(ans.sdp);
   try { await pc.setRemoteDescription(ans); }
-  catch (err) { answered = false; if (manual) alert("配对码 B 不对：" + err.message); return; }
-  $("btn-connect").disabled = true;
+  catch (err) {
+    answered = false; $("btn-connect").disabled = false;
+    if (manual) alert("配对码 B 不对：" + err.message);
+    return;
+  }
   $("btn-connect").textContent = "正在打洞连接……";
   $("home-gather").textContent = manual ? "已收到配对码 B，正在连接……" : "外面那台已自动回传配对码，正在连接……";
-  const t = setTimeout(() => { if (ctl.readyState !== "open") fail("p2p"); }, 25000);
-  ctl.addEventListener("open", () => clearTimeout(t));
+  later(() => { if (!connected) fail("p2p"); }, 25000);
 }
 $("btn-connect").onclick = () => applyAnswer($("answer-in").value, true);
 
 /* ---------- 外面这台：应答方、接收方 ---------- */
-$("btn-away").onclick = () => { role = "away"; $("s-role").hidden = true; $("s-away").hidden = false; };
+$("btn-away").onclick = () => {
+  $("btn-home").disabled = $("btn-away").disabled = true;
+  role = "away"; $("s-role").hidden = true; $("s-away").hidden = false;
+};
+let relayInfo = null;
 $("btn-answer").onclick = async () => {
-  let offer;
-  try { offer = await unpack("A", $("offer-in").value); } catch (err) { return alert("配对码 A 不对：" + err.message); }
+  if ($("btn-answer").disabled) return;
   $("btn-answer").disabled = true;
-  newPc();
-  pc.addEventListener("datachannel", e => {
-    if (e.channel.label === "ctl") { ctl = e.channel; setupCtl(); }
-    else { data = e.channel; data.binaryType = "arraybuffer"; data.onmessage = onData; }
-  });
-  await pc.setRemoteDescription(offer);
-  await pc.setLocalDescription(await pc.createAnswer());
-  await waitGathering(pc, 6000);
+  let offer;
+  try { offer = await unpack("A", $("offer-in").value); }
+  catch (err) { $("btn-answer").disabled = false; return alert("配对码 A 不对：" + err.message); }
+  $("away-status").textContent = "正在探测网络并生成配对码 B……";
+  try {
+    newPc();
+    pc.addEventListener("datachannel", e => {
+      if (e.channel.label === "ctl") { ctl = e.channel; setupCtl(); }
+      else { data = e.channel; data.binaryType = "arraybuffer"; data.onmessage = onData; }
+    });
+    remoteIps = sdpIps(offer.sdp);
+    await pc.setRemoteDescription(offer);
+    await pc.setLocalDescription(await pc.createAnswer());
+    await waitGathering(pc, 6000);
+  } catch (err) {
+    if (pc) pc.close();
+    $("btn-answer").disabled = false; $("away-status").textContent = "";
+    return alert("配对码 A 用不了（可能已过期或不完整），请让家里那台重新生成。");
+  }
+  $("away-status").textContent = "";
   const codeB = await pack("B", pc.localDescription);
   $("answer-out").value = codeB;
   $("away-answer").hidden = false;
@@ -354,18 +397,19 @@ $("btn-answer").onclick = async () => {
     $("away-wait").textContent = "正在自动发回家里那台……";
     relay = await openRelay(relayInfo.room, unb64u(relayInfo.key));
     if (relay.ok) {
-      $("away-wait").textContent = "已自动发回家里那台，稍等就会开始测试。20 秒还没动静，再手动复制配对码 B 发过去。";
+      if (!connected) $("away-wait").textContent = "已自动发回家里那台，稍等就会开始测试。20 秒还没动静，再手动复制配对码 B 发过去。";
       $("away-manual").hidden = true;
       $("away-fallback").open = false;
       let tries = 0;
-      const resend = () => { if (ctl && ctl.readyState === "open") return; relay.send(codeB); if (++tries < 20) setTimeout(resend, 3000); };
+      const resend = () => { if (connected || finished) return; relay.send(codeB); if (++tries < 20) later(resend, 3000); };
       resend();                                     // 家里那台可能还没订阅好，隔 3 秒重发，最多 1 分钟
     } else {
       $("away-wait").textContent = "自动回传连不上，请手动复制配对码 B 发给家里那台。";
     }
+  } else {
+    $("away-wait").textContent = "把配对码 B 发给家里那台后，请尽快在那边粘贴（最好 20 秒内），等太久连接会过期。";
   }
 };
-let relayInfo = null;
 $("copy-answer").onclick = e => copy("answer-out", e.target);
 if (location.hash.startsWith("#A")) {
   const [code, room, key] = location.hash.slice(1).split(".");
@@ -378,19 +422,44 @@ if (location.hash.startsWith("#A")) {
 
 /* ---------- 控制通道 ---------- */
 function setupCtl() {
-  ctl.onmessage = e => onCtl(JSON.parse(e.data));
-  ctl.onopen = async () => {
-    if (relay) { relay.close(); relay = null; }
-    $("s-home").hidden = true; $("s-away").hidden = true; $("s-test").hidden = false;
-    const path = await describePath();
-    $("conn-info").innerHTML = path.html;
-    if (role === "home") runTest(path);
-    else $("progress").textContent = "已连接，家里那台正在往这边推流……";
-  };
-  ctl.onclose = () => { if (!finished) fail("closed"); };
+  ctl.onmessage = e => { try { onCtl(JSON.parse(e.data)); } catch {} };
+  ctl.onopen = onOpen;
+  ctl.onclose = () => { if (!finished) fail(connected ? "closed" : "p2p"); };
+  if (ctl.readyState === "open") onOpen();           // Safari 拿到通道时可能已经是打开的
 }
-const send = o => ctl.readyState === "open" && ctl.send(JSON.stringify(o));
-function waitMsg(t, i) { return new Promise(r => waiters[t + ":" + i] = r); }
+async function onOpen() {
+  if (connected || finished) return;
+  connected = true;
+  if (relay) { relay.close(); relay = null; }
+  $("s-home").hidden = true; $("s-away").hidden = true; $("s-test").hidden = false;
+  keepAwake();
+  const path = await describePath();
+  $("conn-info").innerHTML = path.html;
+  if (role === "home") runTest(path).catch(() => { if (!finished) fail("closed"); });
+  else $("progress").textContent = "已连接，家里那台正在往这边推流……";
+}
+const send = o => { try { ctl.readyState === "open" && ctl.send(JSON.stringify(o)); } catch {} };
+function waitMsg(t, i, ms = 15000) {
+  const key = t + ":" + i;
+  return new Promise((res, rej) => {
+    const tm = setTimeout(() => { delete waiters[key]; rej(new Error("timeout")); }, ms);
+    waiters[key] = {res: v => { clearTimeout(tm); delete waiters[key]; res(v); },
+                    rej: e => { clearTimeout(tm); delete waiters[key]; rej(e); }};
+  });
+}
+function later(fn, ms) { const t = setTimeout(() => { timers.delete(t); fn(); }, ms); timers.add(t); return t; }
+function every(fn, ms) { const t = setInterval(fn, ms); timers.add(t); return t; }
+function stop(t) { clearInterval(t); clearTimeout(t); timers.delete(t); }
+
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && connected && !finished) {
+    wentHidden = true;
+    if (role === "away") send({t: "hidden"});
+  } else if (document.visibilityState === "visible" && connected && !finished && wakeLock && wakeLock.released) keepAwake();
+});
 
 async function describePath() {
   const stats = await pc.getStats();
@@ -403,7 +472,7 @@ async function describePath() {
   const lt = local && local.candidateType, rt = remote && remote.candidateType;
   const myIps = new Set(srflx.map(x => x.ip));
   const remoteIp = remote && (remote.address || remote.ip);
-  const lan = (lt === "host" && rt === "host") || (remoteIp && myIps.has(remoteIp));
+  const lan = (lt === "host" && rt === "host") || !!(remoteIp && myIps.has(remoteIp));
   return {
     lan,
     html: lan
@@ -414,30 +483,36 @@ async function describePath() {
 function typeName(t) { return {host: "本机地址", srflx: "公网映射", prflx: "公网映射", relay: "中继"}[t] || "未知"; }
 
 /* ---------- 测试流程（家里这台执行） ---------- */
-let finished = false;
 async function runTest(path) {
+  for (let k = 0; k < 50 && data.readyState !== "open"; k++) await sleep(100);   // 等数据通道也打开
+  if (data.readyState !== "open") throw new Error("data channel");
   const rtt0 = await measureRtt(10);
   const results = [];
+  let bad = 0;
   for (let k = 0; k < STEPS.length; k++) {
     $("bar").style.width = (k / STEPS.length * 100) + "%";
     $("progress").textContent = `正在测试 ${STEPS[k]} Mbps……`;
     const r = await runStep(k, STEPS[k]);
+    if (finished) return;
     results.push(r); addRow(r);
     send({t: "row", r});
-    if (r.loss > 0.15 || r.delivered < STEPS[k] * 0.7) break;   // 已经明显顶到上限，不再往上加
+    bad = r.stable ? 0 : bad + 1;
+    if (r.netLoss > 0.15 || r.delivered < STEPS[k] * 0.7 || bad >= 2) break;   // 已经顶到上限，不再往上加
   }
   $("bar").style.width = "100%";
   const summary = summarize(results, rtt0, path);
-  send({t: "done", summary});
+  send({t: "done", s: summary});
   showResult(summary);
 }
 
 async function measureRtt(n) {
   const arr = [];
   for (let i = 0; i < n; i++) {
-    const t0 = now(); send({t: "ping", i}); await waitMsg("pong", i); arr.push(now() - t0);
+    const t0 = now(); send({t: "ping", i});
+    try { await waitMsg("pong", i, 3000); arr.push(now() - t0); } catch {}
     await sleep(100);
   }
+  if (!arr.length) throw new Error("no pong");
   arr.sort((a, b) => a - b);
   return arr[Math.floor(arr.length / 2)];
 }
@@ -446,169 +521,230 @@ async function runStep(i, mbps) {
   send({t: "begin", i, mbps});
   await sleep(300);
   const pps = mbps * 1e6 / (PKT * 8), total = Math.floor(pps * STEP_MS / 1000);
-  let seq = 0, sent = 0, blocked = 0;
+  const high = Math.max(64 * 1024, mbps * 1e6 / 8 * 0.1);    // 发送缓冲上限：约 100ms 的数据量
+  let seq = 0, sent = 0, blocked = 0, stepOver = false;
   const loadedRtt = [];
   let pingId = 1000 * (i + 1);
   const t0 = performance.now();
-  const pinger = setInterval(async () => {
+  const pinger = every(() => {
     const id = pingId++, s = now(); send({t: "ping", i: id});
-    await waitMsg("pong", id); loadedRtt.push(now() - s);
+    waitMsg("pong", id, 3000).then(() => { if (!stepOver) loadedRtt.push(now() - s); }, () => {});
   }, 500);
   await new Promise(done => {
-    const timer = setInterval(() => {
+    const timer = every(() => {
+      if (finished) { stop(timer); return done(); }
       const el = performance.now() - t0;
       const due = Math.min(total, Math.floor(pps * el / 1000));
       while (seq < due) {
-        if (data.readyState !== "open" || data.bufferedAmount > HIGH_WATER) blocked++;
-        else {
-          const buf = new ArrayBuffer(PKT), v = new DataView(buf);
-          v.setUint32(0, i); v.setUint32(4, seq); v.setFloat64(8, now());
-          data.send(buf); sent++;
+        let ok = false;
+        if (data.readyState === "open" && data.bufferedAmount <= high) {
+          try {
+            const buf = new ArrayBuffer(PKT), v = new DataView(buf);
+            v.setUint32(0, i); v.setUint32(4, seq); v.setFloat64(8, now());
+            data.send(buf); ok = true;
+          } catch {}
         }
+        ok ? sent++ : blocked++;
         seq++;
       }
-      if (seq >= total) { clearInterval(timer); done(); }
+      if (seq >= total) { stop(timer); done(); }
     }, 5);
   });
-  clearInterval(pinger);
+  stop(pinger);
+  if (finished) return {};
   send({t: "end", i, total, sent, blocked});
-  const r = await waitMsg("result", i);
+  const rr = await waitMsg("result", i, 10000);
+  stepOver = true;
   loadedRtt.sort((a, b) => a - b);
-  r.mbps = mbps;
-  r.rttLoaded = loadedRtt.length ? loadedRtt[Math.floor(loadedRtt.length / 2)] : null;
-  r.stable = r.loss <= 0.02 && r.delivered >= mbps * 0.93 && r.q95 <= 50;
+  const r = {
+    mbps, total, sent, blocked,
+    recv: num(rr.recv), q50: rr.q50 == null ? null : num(rr.q50), q95: rr.q95 == null ? null : num(rr.q95),
+    delivered: num(rr.recv) * PKT * 8 / (STEP_MS / 1000) / 1e6,
+    netLoss: sent ? Math.max(0, (sent - num(rr.recv)) / sent) : 1,
+    rttLoaded: loadedRtt.length ? loadedRtt[Math.floor(loadedRtt.length / 2)] : null
+  };
+  r.stable = r.netLoss <= 0.02 && r.delivered >= mbps * 0.93 && r.q95 != null && r.q95 <= 50;
   return r;
 }
 
 /* ---------- 接收（外面这台） ---------- */
-let cur = null, globalMin = Infinity;
+let cur = null;
 function onData(e) {
+  if (!cur || !(e.data instanceof ArrayBuffer) || e.data.byteLength < 16) return;
   const v = new DataView(e.data), i = v.getUint32(0), owd = now() - v.getFloat64(8);
-  if (!cur || cur.i !== i) return;
+  if (cur.i !== i) return;
   cur.recv++; cur.owd.push(owd);
-  if (owd < globalMin) globalMin = owd;
+  if (owd < cur.min) cur.min = owd;
 }
 async function onCtl(m) {
-  const w = waiters[(m.t === "pong" ? "pong" : m.t) + ":" + m.i];
+  if (!m || typeof m !== "object") return;
+  const w = waiters[m.t + ":" + m.i];
   switch (m.t) {
     case "ping": send({t: "pong", i: m.i}); break;
-    case "pong": if (w) w(); break;
-    case "begin": cur = {i: m.i, recv: 0, owd: []}; $("progress").textContent = `正在接收 ${m.mbps} Mbps……`; break;
+    case "pong": if (w) w.res(); break;
+    case "begin": cur = {i: m.i, recv: 0, owd: [], min: Infinity}; $("progress").textContent = `正在接收 ${num(m.mbps)} Mbps……`; break;
     case "end": {
       await sleep(1000);                // 等路上的包到齐
-      const c = cur, q = c.owd.map(x => x - globalMin).sort((a, b) => a - b);
+      if (!cur || cur.i !== m.i) return;
+      // 排队延迟 = 单向时延 − 本档最小单向时延（每档单独取基准，避免两端时钟漂移累积）
+      const q = cur.owd.map(x => x - cur.min).sort((a, b) => a - b);
       const pct = p => q.length ? q[Math.min(q.length - 1, Math.floor(q.length * p))] : null;
-      send({t: "result", i: m.i, r: {
-        total: m.total, sent: m.sent, blocked: m.blocked, recv: c.recv,
-        loss: 1 - c.recv / m.total,
-        delivered: c.recv * PKT * 8 / (STEP_MS / 1000) / 1e6,
-        q50: pct(0.5), q95: pct(0.95)
-      }});
+      send({t: "result", i: m.i, r: {recv: cur.recv, q50: pct(0.5), q95: pct(0.95)}});
       break;
     }
-    case "result": waiters["result:" + m.i] && waiters["result:" + m.i](m.r); break;
-    case "row": addRow(m.r); break;
-    case "done": showResult(m.summary); break;
+    case "result": if (w) w.res(m.r || {}); break;
+    case "row": if (role === "away") addRow(m.r || {}); break;
+    case "hidden": wentHidden = true; break;
+    case "done": if (role === "away") showResult(m.s || {}); break;
   }
 }
 
 /* ---------- 结果 ---------- */
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 function addRow(r) {
-  const cls = r.stable ? "ok" : (r.loss > 0.1 ? "bad" : "warn");
+  const mbps = num(r.mbps), delivered = num(r.delivered), loss = num(r.netLoss, 1), q95 = r.q95 == null ? null : num(r.q95);
+  const stable = r.stable === true;
+  const cls = stable ? "ok" : (loss > 0.1 || delivered < mbps * 0.7 ? "bad" : "warn");
   const tr = document.createElement("tr");
-  tr.innerHTML = `<td>${r.mbps} Mbps</td><td>${r.delivered.toFixed(1)} Mbps</td><td class="${cls}">${(r.loss * 100).toFixed(1)}%</td><td>${r.q95 == null ? "-" : r.q95.toFixed(0) + " ms"}</td><td class="${cls}">${r.stable ? "稳定" : "不稳"}</td>`;
+  tr.innerHTML = `<td>${mbps} Mbps</td><td>${delivered.toFixed(1)} Mbps</td><td class="${cls}">${(loss * 100).toFixed(1)}%</td><td>${q95 == null ? "-" : q95.toFixed(0) + " ms"}</td><td class="${cls}">${stable ? "稳定" : "不稳"}</td>`;
   document.querySelector("#steps tbody").appendChild(tr);
 }
 
+const NAT_TEXT = {
+  none: ["没有探测到公网映射（探测服务器不通，或网络限制了 UDP）", "bad"],
+  multiip: ["检测到多个公网出口 IP（多线宽带、运营商大内网，或开着代理），打洞可能困难", "warn"],
+  sym: ["对称型 NAT，打洞困难，远程串流大概率需要端口映射或中继", "bad"],
+  symq: ["疑似对称型 NAT（这台设备有多个网卡时可能误判），以上面能否连上为准", "warn"],
+  cone: ["锥形 NAT，打洞条件正常（参考）", "ok"]
+};
 function natVerdict() {
   // 同一个本地端口向多台 STUN 服务器探测，映射出的公网端口不一样 = 对称型 NAT
   const ip = srflx.length ? srflx[0].ip : null;
-  if (!srflx.length) return {ip, text: "没有探测到公网映射（STUN 服务器不通，或网络限制了 UDP）", cls: "bad"};
+  if (!srflx.length) return {code: "none", ip};
+  if (new Set(srflx.map(x => x.ip)).size > 1) return {code: "multiip", ip};
   const groups = {};
   srflx.forEach(x => { const k = x.ip + "|" + x.base; (groups[k] ||= new Set()).add(x.port); });
   const multi = Object.entries(groups).filter(([, set]) => set.size > 1);
-  if (multi.length && multi.every(([k]) => !k.endsWith("|?")))
-    return {ip, text: "对称型 NAT，打洞困难，远程串流大概率需要端口映射或中继", cls: "bad"};
-  if (multi.length) return {ip, text: "疑似对称型 NAT（这台设备有多个网卡时可能误判），以上面能否连上为准", cls: "warn"};
-  return {ip, text: "锥形 NAT，打洞条件正常（参考）", cls: "ok"};
+  if (multi.some(([k]) => !k.endsWith("|?"))) return {code: "sym", ip};
+  if (multi.length) return {code: "symq", ip};
+  return {code: "cone", ip};
 }
-function maskIp(ip) { return ip ? ip.replace(/^(\d+\.\d+)\.\d+\.\d+$/, "$1.*.*") : "未获取"; }
+function maskIp(ip) { return /^\d+\.\d+\.\d+\.\d+$/.test(ip || "") ? ip.replace(/^(\d+\.\d+)\.\d+\.\d+$/, "$1.*.*") : "未获取"; }
 
 function summarize(results, rtt0, path) {
-  const stable = results.filter(r => r.stable).map(r => r.mbps);
-  const maxStable = stable.length ? Math.max(...stable) : 0;
-  const peak = Math.max(...results.map(r => r.delivered));
-  return {maxStable, peak, rtt0, lan: path.lan, nat: natVerdict(),
-    rttLoaded: results.length ? results[results.length - 1].rttLoaded : null};
+  const stableRows = results.filter(r => r.stable);
+  const top = stableRows.length ? stableRows[stableRows.length - 1] : null;
+  return {
+    maxStable: top ? top.mbps : 0,
+    peak: Math.max(0, ...results.map(r => r.delivered)),
+    rtt0, rttLoaded: top ? top.rttLoaded : null,       // 满载延迟取最高稳定档，不取已经测崩的那档
+    lan: path.lan, nat: natVerdict(), hidden: wentHidden
+  };
 }
 
-function advice(s) {
-  const rec = Math.floor(s.maxStable * 0.8 * 2) / 2;   // 留 20% 余量，取整到 0.5
+function advice(maxStable) {
+  const rec = Math.floor(maxStable * 0.8 * 2) / 2;   // 留 20% 余量，取整到 0.5
+  const kbps = Math.round(rec * 1000);
   let level, tip, cls;
-  if (s.maxStable === 0) {
+  if (maxStable === 0) {
     level = "不建议远程串流"; cls = "bad";
     tip = "家里宽带往外连 2 Mbps 都送不稳。先查宽带上行：找运营商问上行带宽、换个时段再测，或者换宽带。买盒子、做组网都解决不了上行不够的问题。";
-  } else if (rec >= 15) { level = "1080p 60 帧"; cls = "ok"; tip = `码率设 15 Mbps（chiaki-ng 可以再往上调，到 ${rec} Mbps 都稳），可开 HEVC。`; }
-  else if (rec >= 10) { level = "1080p 60 帧"; cls = "ok"; tip = `码率设 ${rec} Mbps，开 HEVC。`; }
-  else if (rec >= 6) { level = "1080p 30 帧 或 720p 60 帧"; cls = "ok"; tip = `码率设 ${rec} Mbps，务必开 HEVC。`; }
-  else if (rec >= 3.5) { level = "720p 30 帧"; cls = "warn"; tip = `码率设 ${rec} Mbps，务必开 HEVC。画质够看，动作游戏偶尔会糊。`; }
-  else if (rec >= 2) { level = "540p 30 帧"; cls = "warn"; tip = `码率设 ${rec} Mbps，开 HEVC。能玩，但画质一般，适合慢节奏游戏。`; }
-  else { level = "勉强可玩"; cls = "bad"; tip = "上行太低，只能最低画质，体验会比较差。"; }
-  return {rec: Math.min(rec, 15), level, tip, cls};
+  } else if (rec >= 15) { level = "1080p 60 帧"; cls = "ok"; tip = `PXPlay / chiaki-ng 码率填 15000 kbps 就够用，想要更清楚可以往上加，${kbps} kbps 以内都稳；可开 HEVC。`; }
+  else if (rec >= 10) { level = "1080p 60 帧"; cls = "ok"; tip = `PXPlay / chiaki-ng 码率填 ${kbps} kbps，开 HEVC。`; }
+  else if (rec >= 6) { level = "1080p 30 帧 或 720p 60 帧"; cls = "ok"; tip = `PXPlay / chiaki-ng 码率填 ${kbps} kbps，务必开 HEVC。`; }
+  else if (rec >= 3.5) { level = "720p 30 帧"; cls = "warn"; tip = `PXPlay / chiaki-ng 码率填 ${kbps} kbps，务必开 HEVC。画质够看，动作游戏偶尔会糊。`; }
+  else { level = "540p 30 帧"; cls = "warn"; tip = `PXPlay / chiaki-ng 码率填 ${kbps} kbps，开 HEVC。能玩，但画质一般，适合慢节奏游戏。`; }
+  const official = maxStable === 0 ? "" : maxStable < 5
+    ? "官方 PS Remote Play 要求上行至少 5 Mbps，这条线路用官方 App 很可能连不上或很糊，建议用 PXPlay / chiaki-ng 手动设低码率。"
+    : `官方 PS Remote Play 连 PS5 时画质默认自动调节；如果卡，到设置里把分辨率限到“${level.split(" ")[0]}”或更低。`;
+  return {rec, kbps, level, tip, cls, official};
 }
 
-function showResult(s) {
+function showResult(raw) {
+  if (finished) return;
   finished = true;
+  stopAll();
+  // 对端发来的结果只取数字和固定选项，文案全在本地生成
+  const s = {
+    maxStable: num(raw.maxStable), peak: num(raw.peak), rtt0: num(raw.rtt0),
+    rttLoaded: raw.rttLoaded == null ? null : num(raw.rttLoaded),
+    lan: raw.lan === true, hidden: raw.hidden === true || wentHidden,
+    nat: {code: raw.nat && NAT_TEXT[raw.nat.code] ? raw.nat.code : "none", ip: raw.nat && typeof raw.nat.ip === "string" ? raw.nat.ip : null}
+  };
+  const [natText, natCls] = NAT_TEXT[s.nat.code];
   $("progress").textContent = "测试完成。";
   $("test-title").textContent = "测试明细";
-  const a = advice(s);
+  const a = advice(s.maxStable);
   const rttCls = s.rtt0 < 40 ? "ok" : s.rtt0 < 70 ? "warn" : "bad";
   const rttTip = s.rtt0 < 40 ? "延迟很低，操作跟手" : s.rtt0 < 70 ? "延迟可以接受，格斗、射击类会有一点感觉" : "延迟偏高，动作游戏会明显不跟手";
   const report = [
-    "【PS5 远程串流网络体检】",
+    "【远程串流网络体检】",
     `最高稳定码率：${s.maxStable} Mbps（峰值 ${s.peak.toFixed(1)} Mbps）`,
-    `往返延迟：${Math.round(s.rtt0)} ms${s.rttLoaded ? `（满载时 ${Math.round(s.rttLoaded)} ms）` : ""}`,
-    `家里 NAT：${s.nat.text}`,
-    `建议：${a.level}${a.rec ? `，码率 ${a.rec} Mbps` : ""}`,
-    s.lan ? "注意：两台设备在同一网络，结果不代表远程效果" : ""
+    `往返延迟：${Math.round(s.rtt0)} ms${s.rttLoaded != null ? `（满载时 ${Math.round(s.rttLoaded)} ms）` : ""}`,
+    `家里 NAT：${natText}`,
+    `建议：${a.level}${a.kbps ? (a.rec >= 15 ? `，码率 15000 kbps 起（最高 ${a.kbps} kbps）` : `，码率 ${a.kbps} kbps`) : ""}`,
+    s.lan ? "注意：两台设备在同一网络，结果不代表远程效果" : "",
+    s.hidden ? "注意：测试期间页面切到过后台或锁屏，结果可能偏低" : ""
   ].filter(Boolean).join("\n");
   $("s-result").hidden = false;
   $("s-result").innerHTML = `
     <h2>体检结果</h2>
     ${s.lan ? `<p class="warn">⚠ 这次两台设备在同一个网络里，结果偏乐观。请让外面那台换成 4G/5G 再测一次。</p>` : ""}
+    ${s.hidden ? `<p class="warn">⚠ 测试期间有一台的页面切到过后台或锁屏，结果可能偏低，建议两台都保持亮屏重测一次。</p>` : ""}
     <div class="hint">家里宽带往外最高稳定码率</div>
     <div class="big ${a.cls}">${s.maxStable} Mbps</div>
     <div class="kv">
-      <div>建议画质</div><div class="${a.cls}"><strong>${a.level}</strong></div>
-      <div>怎么设置</div><div>${a.tip}</div>
-      <div>往返延迟</div><div class="${rttCls}">${Math.round(s.rtt0)} ms，${rttTip}${s.rttLoaded ? `；满载时 ${Math.round(s.rttLoaded)} ms` : ""}</div>
-      <div>家里 NAT</div><div class="${s.nat.cls}">${s.nat.text}</div>
-      <div>家里出口 IP</div><div>${maskIp(s.nat.ip)}</div>
+      <div>建议画质</div><div class="${a.cls}"><strong>${esc(a.level)}</strong></div>
+      <div>怎么设置</div><div>${esc(a.tip)}</div>
+      ${a.official ? `<div>官方 App</div><div>${esc(a.official)}</div>` : ""}
+      <div>往返延迟</div><div class="${rttCls}">${Math.round(s.rtt0)} ms，${rttTip}${s.rttLoaded != null ? `；满载时 ${Math.round(s.rttLoaded)} ms` : ""}</div>
+      <div>家里 NAT</div><div class="${natCls}">${esc(natText)}</div>
+      <div>家里出口 IP</div><div>${esc(maskIp(s.nat.ip))}</div>
     </div>
-    <p class="hint">官方 PS Remote Play 不能手动设码率，只能选分辨率：按上面的建议画质选，或者选更低一档。PXPlay、chiaki-ng 可以直接设码率。</p>
-    <textarea id="report" readonly>${report}</textarea>
+    <p class="hint">在 4G/5G 信号一般的地方，浏览器测速受自身拥塞控制影响，结果可能比 PS5 实际能跑的略保守。</p>
+    <textarea id="report" readonly></textarea>
     <div class="btns"><button id="copy-report">复制结果</button><button class="ghost" onclick="location.reload()">重新测试</button></div>`;
+  $("report").value = report;
   $("copy-report").onclick = e => copy("report", e.target);
+}
+
+function stopAll() {
+  timers.forEach(t => { clearInterval(t); clearTimeout(t); }); timers.clear();
+  Object.values(waiters).forEach(w => w.rej(new Error("stopped")));
+  if (relay) { relay.close(); relay = null; }
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+}
+
+function fatal(msg) {
+  finished = true; stopAll();
+  $("s-home").hidden = $("s-away").hidden = true;
+  $("s-error").hidden = false;
+  $("s-error").innerHTML = `<h2 class="bad">没法开始测试</h2><p>${esc(msg)}</p>`;
 }
 
 function fail(kind) {
   if (finished) return;
   finished = true;
+  stopAll();
+  try { pc && pc.close(); } catch {}
+  $("s-home").hidden = $("s-away").hidden = true;
   $("s-error").hidden = false;
   const sameNet = srflx.some(x => remoteIps.includes(x.ip));
   if (kind === "p2p" && sameNet) {
     $("s-error").innerHTML = `<h2 class="warn">两台设备在同一个网络里</h2>
       <p>两边的公网出口是同一个，测不出远程效果，有的路由器也不允许这样互连。请把外面那台换成 4G/5G（关掉 Wi‑Fi）或别处的网络，再重新测。</p>
+      <p class="hint">极少数情况下，同一运营商的不同用户也会共用一个公网出口，这时也会出现这个提示。</p>
       <button onclick="location.reload()">重新测试</button>`;
     return;
   }
   $("s-error").innerHTML = kind === "p2p"
     ? `<h2 class="bad">两台设备没能直接连上</h2>
        <p>说明家里和外面这两个网络之间<strong>打洞失败</strong>。这种情况下 PS5 远程串流大概率也直连不上（官方 App 一直转圈或报错）。</p>
-       <ul><li>先确认两边配对码都复制完整、外面那台没有开代理或 VPN，再试一次。</li>
-       <li>还不行：需要在家里路由器做端口映射（要有公网 IP），或者用 EasyTier 一类的组网工具走中继。</li></ul>
+       <ul><li>先确认外面那台没有开代理或 VPN，手动配对的话要在 20 秒内把配对码 B 粘贴回家里，然后重试。</li>
+       <li>还不行：需要在家里路由器做端口映射（要有公网 IP），或者用 EasyTier 一类的组网工具走中继。</li>
+       <li>例外：家里路由器开了 UPnP 并且有公网 IP 时，PS5 能自动开端口，可能比这里更容易连上。</li></ul>
        <button onclick="location.reload()">重新测试</button>`
-    : `<h2 class="bad">连接中断了</h2><p>测试过程中连接断开（可能是页面被切到后台、锁屏或网络切换）。请保持两台设备的页面都在前台，再测一次。</p>
+    : `<h2 class="bad">连接中断了</h2><p>测试过程中连接断开（可能是页面被切到后台、锁屏或网络切换）。请保持两台设备的页面都在前台、亮屏，再测一次。</p>
        <button onclick="location.reload()">重新测试</button>`;
 }
 </script>
