@@ -40,7 +40,7 @@ details summary{cursor:pointer;color:var(--muted)}
 <body>
 <main>
 <h1>PS5 远程串流 · 网络体检</h1>
-<p class="sub">买盒子、找人配置之前，先测测你家宽带能不能远程玩 PS5、能玩什么画质。全程两台设备直接互测，不经过任何服务器。</p>
+<p class="sub">买盒子、找人配置之前，先测测你家宽带能不能远程玩 PS5、能玩什么画质。测试数据只在两台设备之间直接传，不经过服务器。</p>
 
 <section id="s-role" class="card">
   <h2>这台设备在哪？</h2>
@@ -79,10 +79,15 @@ details summary{cursor:pointer;color:var(--muted)}
   <textarea id="offer-in" placeholder="粘贴配对码 A"></textarea>
   <button id="btn-answer">生成配对码 B</button>
   <div id="away-answer" hidden>
-    <p style="margin-top:16px">把<strong>配对码 B</strong>发回家里那台，在那边粘贴后点“连接并开始测试”：</p>
-    <textarea id="answer-out" readonly></textarea>
-    <button id="copy-answer">复制配对码 B</button>
-    <p class="status" id="away-wait">等待家里那台连接……</p>
+    <p class="status" id="away-wait" style="margin-top:16px">等待家里那台连接……</p>
+    <div id="away-manual">
+      <p>把<strong>配对码 B</strong>发回家里那台，在那边粘贴后点“连接并开始测试”：</p>
+    </div>
+    <details id="away-fallback" open>
+      <summary>配对码 B</summary>
+      <textarea id="answer-out" readonly></textarea>
+      <button id="copy-answer">复制配对码 B</button>
+    </details>
   </div>
 </section>
 
@@ -104,6 +109,7 @@ details summary{cursor:pointer;color:var(--muted)}
   <ul>
     <li>PS5 远程串流时，画面从家里 PS5 往外传，<strong>瓶颈几乎总是家里宽带的上行</strong>。很多宽带下行几百兆，上行只有几兆到二三十兆。</li>
     <li>本页从家里那台往外面那台，按 2、4、6…30 Mbps 逐档推送模拟视频流，看每档能不能稳定送达，找出“最高稳定码率”。</li>
+    <li>扫码配对时，外面那台会把配对码经公共消息服务器（EMQX）自动发回家里那台。内容用二维码里的一次性密钥加密，服务器看不到。连上之后，测试数据只在两台设备之间直接传。</li>
     <li>两台设备点对点直连，和 PS5 串流打洞走的是同一类路径。如果这里都连不上，PS5 远程串流大概率也直连不上，需要端口映射或组网工具。</li>
     <li>结果仅供参考：家里那台如果用 Wi‑Fi，信号差也会拉低结果；PS5 本身最好插网线。官方 PS Remote Play 只能选分辨率，不能手动设码率；第三方客户端 PXPlay、chiaki-ng 可以。</li>
   </ul>
@@ -209,6 +215,76 @@ function newPc() {
   return pc;
 }
 
+/* ---------- 自动回传：经公共 MQTT 服务器中转，内容用二维码里的密钥加密 ---------- */
+const RELAYS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker-cn.emqx.io:8084/mqtt"];
+const b64u = bytes => { let s = ""; bytes.forEach(b => s += String.fromCharCode(b)); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
+const unb64u = t => { t = t.replace(/-/g, "+").replace(/_/g, "/"); return Uint8Array.from(atob(t + "===".slice((t.length + 3) % 4)), c => c.charCodeAt(0)); };
+const rand = n => crypto.getRandomValues(new Uint8Array(n));
+function mqttConnect(url) {
+  const enc = s => { const b = new TextEncoder().encode(s); return [b.length >> 8, b.length & 255, ...b]; };
+  const len = n => { const o = []; do { let d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; o.push(d); } while (n > 0); return o; };
+  const pkt = (h, vh, pl) => new Uint8Array([h, ...len(vh.length + pl.length), ...vh, ...pl]);
+  return new Promise((resolve, reject) => {
+    let ws;
+    try { ws = new WebSocket(url, "mqtt"); } catch (e) { return reject(e); }
+    ws.binaryType = "arraybuffer";
+    const handlers = {}; let buf = new Uint8Array(0), ka;
+    const client = {
+      sub(topic, fn) { handlers[topic] = fn; ws.send(pkt(0x82, [0, 1], [...enc(topic), 0])); },
+      pub(topic, bytes) { if (ws.readyState === 1) ws.send(pkt(0x30, enc(topic), [...bytes])); },
+      close() { clearInterval(ka); try { ws.close(); } catch {} }
+    };
+    const t = setTimeout(() => { client.close(); reject(new Error("timeout")); }, 8000);
+    ws.onerror = () => { clearTimeout(t); reject(new Error("ws error")); };
+    ws.onclose = () => clearInterval(ka);
+    ws.onopen = () => ws.send(pkt(0x10, [...enc("MQTT"), 4, 2, 0, 60], enc("sc" + b64u(rand(9)))));
+    ws.onmessage = e => {
+      const nb = new Uint8Array(e.data), m = new Uint8Array(buf.length + nb.length);
+      m.set(buf); m.set(nb, buf.length); buf = m;
+      for (;;) {                                    // 一个 WebSocket 帧里可能有半个或多个 MQTT 包
+        let i = 1, n = 0, mul = 1, d;
+        do { if (i >= buf.length) return; d = buf[i++]; n += (d & 127) * mul; mul *= 128; } while (d & 128);
+        if (buf.length < i + n) return;
+        const type = buf[0] >> 4, body = buf.slice(i, i + n);
+        buf = buf.slice(i + n);
+        if (type === 2) {                           // CONNACK
+          clearTimeout(t);
+          if (body[1] !== 0) { client.close(); return reject(new Error("refused")); }
+          ka = setInterval(() => ws.readyState === 1 && ws.send(new Uint8Array([0xC0, 0])), 30000);
+          resolve(client);
+        } else if (type === 3) {                    // PUBLISH（QoS 0，没有包序号）
+          const tl = (body[0] << 8) | body[1];
+          const topic = new TextDecoder().decode(body.slice(2, 2 + tl));
+          handlers[topic] && handlers[topic](body.slice(2 + tl));
+        }
+      }
+    };
+  });
+}
+async function openRelay(room, keyBytes, onMsg) {
+  const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+  const topic = "stream-check/v1/" + room;
+  const clients = (await Promise.allSettled(RELAYS.map(mqttConnect)))
+    .filter(r => r.status === "fulfilled").map(r => r.value);
+  if (onMsg) clients.forEach(c => c.sub(topic, async bytes => {
+    try {
+      const plain = await crypto.subtle.decrypt({name: "AES-GCM", iv: bytes.slice(0, 12)}, key, bytes.slice(12));
+      onMsg(new TextDecoder().decode(plain));
+    } catch {}                                      // 不是用这把密钥加密的，忽略
+  }));
+  return {
+    ok: clients.length > 0,
+    async send(text) {
+      const iv = rand(12);
+      const ct = new Uint8Array(await crypto.subtle.encrypt({name: "AES-GCM", iv}, key, new TextEncoder().encode(text)));
+      const msg = new Uint8Array(12 + ct.length); msg.set(iv); msg.set(ct, 12);
+      clients.forEach(c => c.pub(topic, msg));
+    },
+    close() { clients.forEach(c => c.close()); }
+  };
+}
+let relay = null;
+
 /* ---------- 家里这台：发起方、发送方 ---------- */
 $("btn-home").onclick = async () => {
   role = "home"; $("s-role").hidden = true; $("s-home").hidden = false;
@@ -221,27 +297,41 @@ $("btn-home").onclick = async () => {
   await waitGathering(pc, 6000);
   const codeA = await pack("A", pc.localDescription);
   $("offer-out").value = codeA;
-  const online = /^https?:$/.test(location.protocol);
-  drawQr($("offer-qr"), online ? location.origin + location.pathname + "#" + codeA : codeA);
-  $("qr-hint").textContent = online
-    ? "扫码后会直接打开本工具，并自动生成配对码 B。"
+  const online = /^https?:$/.test(location.protocol) && window.crypto && crypto.subtle;
+  const room = b64u(rand(9)), keyBytes = rand(16);
+  drawQr($("offer-qr"), online ? location.origin + location.pathname + "#" + codeA + "." + room + "." + b64u(keyBytes) : codeA);
+  const hint = online
+    ? "扫码后会直接打开本工具，配对会自动完成。"
     : "当前是本地打开的页面：扫码得到的是一串文字，复制后到外面那台点“我在外面”粘贴。";
-  if (!srflx.length) $("qr-hint").textContent += " ⚠ 没探测到公网映射，这个网络可能限制了 UDP，连接大概率会失败。";
+  const udpWarn = srflx.length ? "" : " ⚠ 没探测到公网映射，这个网络可能限制了 UDP，连接大概率会失败。";
+  $("qr-hint").textContent = hint + udpWarn;
   $("home-gather").textContent = "探测完成。";
   $("home-offer").hidden = false;
+  if (online) {
+    relay = await openRelay(room, keyBytes, code => applyAnswer(code));
+    if (!relay.ok) $("qr-hint").textContent = "扫码后会直接打开本工具。自动回传连不上，需要把外面那台显示的配对码 B 手动粘贴到下面。" + udpWarn;
+  }
 };
 $("copy-offer").onclick = e => copy("offer-out", e.target);
-$("btn-connect").onclick = async () => {
-  try {
-    const ans = await unpack("B", $("answer-in").value);
-    remoteIps = sdpIps(ans.sdp);
-    await pc.setRemoteDescription(ans);
-  } catch (err) { return alert("配对码 B 不对：" + err.message); }
+let answered = false;
+async function applyAnswer(code, manual) {
+  if (answered) return;
+  let ans;
+  try { ans = await unpack("B", code); }
+  catch (err) { if (manual) alert("配对码 B 不对：" + err.message); return; }
+  if (answered) return;
+  answered = true;
+  $("answer-in").value = code;
+  remoteIps = sdpIps(ans.sdp);
+  try { await pc.setRemoteDescription(ans); }
+  catch (err) { answered = false; if (manual) alert("配对码 B 不对：" + err.message); return; }
   $("btn-connect").disabled = true;
   $("btn-connect").textContent = "正在打洞连接……";
+  $("home-gather").textContent = manual ? "已收到配对码 B，正在连接……" : "外面那台已自动回传配对码，正在连接……";
   const t = setTimeout(() => { if (ctl.readyState !== "open") fail("p2p"); }, 25000);
   ctl.addEventListener("open", () => clearTimeout(t));
-};
+}
+$("btn-connect").onclick = () => applyAnswer($("answer-in").value, true);
 
 /* ---------- 外面这台：应答方、接收方 ---------- */
 $("btn-away").onclick = () => { role = "away"; $("s-role").hidden = true; $("s-away").hidden = false; };
@@ -257,12 +347,29 @@ $("btn-answer").onclick = async () => {
   await pc.setRemoteDescription(offer);
   await pc.setLocalDescription(await pc.createAnswer());
   await waitGathering(pc, 6000);
-  $("answer-out").value = await pack("B", pc.localDescription);
+  const codeB = await pack("B", pc.localDescription);
+  $("answer-out").value = codeB;
   $("away-answer").hidden = false;
+  if (relayInfo && window.crypto && crypto.subtle) {
+    $("away-wait").textContent = "正在自动发回家里那台……";
+    relay = await openRelay(relayInfo.room, unb64u(relayInfo.key));
+    if (relay.ok) {
+      $("away-wait").textContent = "已自动发回家里那台，稍等就会开始测试。20 秒还没动静，再手动复制配对码 B 发过去。";
+      $("away-manual").hidden = true;
+      $("away-fallback").open = false;
+      let tries = 0;
+      const resend = () => { if (ctl && ctl.readyState === "open") return; relay.send(codeB); if (++tries < 20) setTimeout(resend, 3000); };
+      resend();                                     // 家里那台可能还没订阅好，隔 3 秒重发，最多 1 分钟
+    } else {
+      $("away-wait").textContent = "自动回传连不上，请手动复制配对码 B 发给家里那台。";
+    }
+  }
 };
+let relayInfo = null;
 $("copy-answer").onclick = e => copy("answer-out", e.target);
 if (location.hash.startsWith("#A")) {
-  const code = location.hash.slice(1);
+  const [code, room, key] = location.hash.slice(1).split(".");
+  if (room && key) relayInfo = {room, key};
   history.replaceState(null, "", location.pathname);   // 防止刷新后重复使用旧配对码
   $("btn-away").click();
   $("offer-in").value = code;
@@ -273,6 +380,7 @@ if (location.hash.startsWith("#A")) {
 function setupCtl() {
   ctl.onmessage = e => onCtl(JSON.parse(e.data));
   ctl.onopen = async () => {
+    if (relay) { relay.close(); relay = null; }
     $("s-home").hidden = true; $("s-away").hidden = true; $("s-test").hidden = false;
     const path = await describePath();
     $("conn-info").innerHTML = path.html;
