@@ -35,6 +35,12 @@ ul{padding-left:20px;margin:6px 0}
 details summary{cursor:pointer;color:var(--muted)}
 .qr{display:flex;flex-direction:column;align-items:center;gap:8px;margin:10px 0}
 .qr canvas{width:min(320px,80vw);height:auto;image-rendering:pixelated;background:#fff;border-radius:8px}
+select,input{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+input[type=number]{width:7em}
+.form{display:grid;grid-template-columns:auto 1fr;gap:8px 12px;align-items:center;margin:10px 0}
+.note{border-left:3px solid var(--line);padding:4px 10px;margin:8px 0}
+.note.ok{border-color:var(--ok)}.note.warn{border-color:var(--warn)}.note.bad{border-color:var(--bad)}
+.note.ok,.note.warn,.note.bad{color:var(--ink)}
 </style>
 </head>
 <body>
@@ -48,7 +54,7 @@ details summary{cursor:pointer;color:var(--muted)}
   <h2>这台设备在哪？</h2>
   <p>需要<strong>两台设备同时打开本页</strong>：</p>
   <ul>
-    <li><strong>家里那台</strong>：连着 PS5 所在的宽带（电脑或连家里 Wi‑Fi 的手机都行，最好离路由器近一点）。</li>
+    <li><strong>家里那台</strong>：代替 PS5 测试，要和 PS5 <strong>走同一条网</strong>，也就是连同一个路由器，并关掉加速器、VPN 和代理。PS5 插网线的话，最好用插网线的电脑；用手机就离路由器近一点。</li>
     <li><strong>外面那台</strong>：在你准备玩的地方（公司、宿舍）；只是想先自测的话，拿手机<strong>关掉 Wi‑Fi 用 4G/5G</strong>就行。</li>
   </ul>
   <div class="btns">
@@ -59,7 +65,16 @@ details summary{cursor:pointer;color:var(--muted)}
 
 <section id="s-home" class="card" hidden>
   <h2>家里这台</h2>
+  <details class="hint" style="margin-bottom:10px">
+    <summary>这台是代替 PS5 测的，要和 PS5 走同一条网（点开看怎么对齐）</summary>
+    <ul>
+      <li>连 PS5 用的那个路由器。PS5 插网线的话，最好也用插网线的电脑来测；用手机就靠近路由器，连 5G 频段的 Wi‑Fi。</li>
+      <li>关掉这台上的加速器、VPN 和代理（UU、迅游、Clash 之类）。</li>
+      <li>PS5 如果走旁路由或软路由（PS5 上的路径：设置 → 网络 → 连接状态 → 查看连接状态，看「默认网关」），这台也要把网关设成同一个。</li>
+    </ul>
+  </details>
   <div id="home-gather" class="status">正在探测家里网络……</div>
+  <div id="home-env"></div>
   <div id="home-offer" hidden>
     <p>① 用外面那台手机的<strong>相机或浏览器扫这个二维码</strong>（用微信扫的话，打开后请点右上角选「在浏览器打开」）：</p>
     <div class="qr"><canvas id="offer-qr"></canvas><div class="hint" id="qr-hint"></div></div>
@@ -119,6 +134,8 @@ details summary{cursor:pointer;color:var(--muted)}
     <li>浏览器测速自带拥塞控制，网络有零星丢包时会主动降速，所以在 4G/5G 信号一般的地方，结果可能比 PS5 实际能跑的略保守。</li>
     <li>扫码配对时，外面那台会把配对码经公共消息服务器（EMQX）自动发回家里那台。内容用二维码里的一次性密钥加密，服务器看不到。连上之后，测试数据只在两台设备之间直接传。</li>
     <li>两台设备点对点直连，和 PS5 串流打洞走的是同一类路径。如果这里都连不上，PS5 远程串流大概率也直连不上，需要端口映射或组网工具。例外：家里路由器开了 UPnP 并且有公网 IP 时，PS5 能自动开端口，可能比这里更容易连上。</li>
+    <li>本页是用家里那台设备<strong>代替 PS5</strong> 测的。如果两者走的路不一样，结果就会有偏差：比如 PS5 插网线而这台用 Wi‑Fi，PS5 走旁路由而这台没走，或者这台开着加速器。所以测完后会请你填一下 PS5 自带测速的结果，两边对照一下。</li>
+    <li>为了发现加速器和代理，家里那台会把自己的公网出口 IP 发给 ipinfo.io，用来查运营商。除此之外不上传任何东西。</li>
     <li>结果仅供参考：家里那台如果用 Wi‑Fi，信号差也会拉低结果；PS5 本身最好插网线。官方 PS Remote Play 连 PS5 时画质自动调节，只能限制分辨率和选帧率，不能手动设码率；第三方客户端 PXPlay、chiaki-ng 可以手动设码率（单位是 kbps，比如 6 Mbps 填 6000）。</li>
   </ul>
 </details>
@@ -363,6 +380,7 @@ $("btn-home").onclick = async () => {
   $("qr-hint").textContent = hint + udpWarn;
   $("home-gather").textContent = "探测完成。";
   $("home-offer").hidden = false;
+  checkHomeEnv();
   if (online && qrOk) {
     $("home-manual").open = false;
     relay.ready.then(ok => {
@@ -373,6 +391,51 @@ $("btn-home").onclick = async () => {
   } else if (relay) { relay.close(); relay = null; }
 };
 $("copy-offer").onclick = e => copy("offer-out", e.target);
+
+/* ---------- 家里这台能不能代表 PS5：查入网方式和出口 ---------- */
+let homeEnv = {conn: "", exit: ""};   // conn: cellular / wifi / ethernet；exit: ok / proxy
+const ENV_TEXT = {
+  cellular: "家里那台用的是手机流量，测的不是家里宽带",
+  proxy: "家里那台的出口是机房或海外 IP，很可能开着加速器、VPN 或代理，测的是那条线路，不是家里宽带"
+};
+const CLOUD_ORG = /cloud|hosting|data ?cent|\bidc\b|vps|alibaba|aliyun|tencent|amazon|\baws\b|google|microsoft|azure|cloudflare|digitalocean|vultr|choopa|linode|akamai|ovh|hetzner|leaseweb|m247|zenlayer|ucloud|kingsoft|huawei|baidu|bytedance|volcano|oracle|global/i;
+function ispName(org) {
+  if (/chinanet|china telecom|\bAS4134\b|\bAS4812\b/i.test(org)) return "中国电信";
+  if (/unicom|china169|\bAS4837\b|\bAS4808\b/i.test(org)) return "中国联通";
+  if (/china mobile|cmnet|\bAS9808\b|\bAS5604\d\b/i.test(org)) return "中国移动";
+  if (/cernet/i.test(org)) return "教育网";
+  if (/broadcast|radio|cable/i.test(org)) return "广电";
+  return org.replace(/^AS\d+\s*/, "");
+}
+function renderEnv(items) {
+  $("home-env").innerHTML = items.map(([cls, html]) => `<div class="note ${cls}">${html}</div>`).join("");
+}
+async function checkHomeEnv() {
+  const items = [];
+  const ct = navigator.connection && navigator.connection.type;      // 只有安卓 Chrome 等给这个值
+  if (ct === "cellular") {
+    homeEnv.conn = "cellular";
+    items.push(["bad", "⚠ 这台正在用<strong>手机流量</strong>，测的不是家里宽带。请连上 PS5 所在的 Wi‑Fi、关掉移动数据后刷新本页。"]);
+  } else if (ct === "ethernet") homeEnv.conn = "ethernet";
+  else if (ct === "wifi") homeEnv.conn = "wifi";
+  renderEnv(items);
+  const ip = srflx.length ? srflx[0].ip : null;
+  if (!ip) return;
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), 5000);
+  let info;
+  try { info = await (await fetch("https://ipinfo.io/" + encodeURIComponent(ip) + "/json", {signal: ac.signal, credentials: "omit"})).json(); }
+  catch { return; } finally { clearTimeout(t); }
+  if (finished || !info || typeof info.org !== "string") return;
+  const org = info.org.slice(0, 80), country = String(info.country || ""), region = String(info.region || "").slice(0, 40);
+  if (CLOUD_ORG.test(org) || (country && country !== "CN")) {
+    homeEnv.exit = "proxy";
+    items.push(["bad", `⚠ 这台的公网出口是 <strong>${esc(org)}</strong>（${esc(country)}${region ? " · " + esc(region) : ""}），不像家庭宽带。很可能开着<strong>加速器、VPN 或代理</strong>，测出来的是那条线路，不是 PS5 用的宽带。请关掉后刷新本页重测。`]);
+  } else {
+    homeEnv.exit = "ok";
+    items.push(["ok", `这台的出口：<strong>${esc(ispName(org))}</strong>${region ? " · " + esc(region) : ""}。应该和 PS5 那条宽带是同一家运营商，不是的话说明这台没走 PS5 那条网。`]);
+  }
+  renderEnv(items);
+}
 
 let answered = false;
 async function applyAnswer(code, manual) {
@@ -716,7 +779,8 @@ function summarize(results, rtt0, path) {
     maxStable: top ? top.mbps : 0,
     peak: Math.max(0, ...results.map(r => r.delivered)),
     rtt0, rttLoaded: top ? top.rttLoaded : null,       // 满载延迟取最高稳定档，不取已经测崩的那档
-    lan: path.lan, nat: natVerdict(), hidden: wentHidden
+    lan: path.lan, nat: natVerdict(), hidden: wentHidden,
+    env: {conn: homeEnv.conn, exit: homeEnv.exit}
   };
 }
 
@@ -747,8 +811,11 @@ function showResult(raw) {
     maxStable: num(raw.maxStable), peak: num(raw.peak), rtt0: num(raw.rtt0),
     rttLoaded: raw.rttLoaded == null ? null : num(raw.rttLoaded),
     lan: raw.lan === true, hidden: raw.hidden === true || wentHidden,
-    nat: {code: raw.nat && Object.prototype.hasOwnProperty.call(NAT_TEXT, raw.nat.code) ? raw.nat.code : "none", ip: raw.nat && typeof raw.nat.ip === "string" ? raw.nat.ip : null}
+    nat: {code: raw.nat && Object.prototype.hasOwnProperty.call(NAT_TEXT, raw.nat.code) ? raw.nat.code : "none", ip: raw.nat && typeof raw.nat.ip === "string" ? raw.nat.ip : null},
+    env: {conn: raw.env && ["cellular", "wifi", "ethernet"].includes(raw.env.conn) ? raw.env.conn : "",
+          exit: raw.env && raw.env.exit === "proxy" ? "proxy" : ""}
   };
+  const envWarn = [s.env.conn === "cellular" ? ENV_TEXT.cellular : "", s.env.exit === "proxy" ? ENV_TEXT.proxy : ""].filter(Boolean);
   const [natText, natCls] = NAT_TEXT[s.nat.code];
   $("progress").textContent = "测试完成。";
   $("test-title").textContent = "测试明细";
@@ -762,11 +829,13 @@ function showResult(raw) {
     `家里 NAT：${natText}`,
     `建议：${a.level}${a.kbps ? (a.rec >= 15 ? `，码率 15000 kbps 起（最高 ${a.kbps} kbps）` : `，码率 ${a.kbps} kbps`) : ""}`,
     s.lan ? "注意：两台设备在同一网络，结果不代表远程效果" : "",
-    s.hidden ? "注意：测试期间页面切到过后台或锁屏，结果可能偏低" : ""
+    s.hidden ? "注意：测试期间页面切到过后台或锁屏，结果可能偏低" : "",
+    ...envWarn.map(w => "注意：" + w + "，结果不代表 PS5")
   ].filter(Boolean).join("\n");
   $("s-result").hidden = false;
   $("s-result").innerHTML = `
     <h2>体检结果</h2>
+    ${envWarn.map(w => `<p class="bad">⚠ ${esc(w)}，<strong>这次结果不代表 PS5</strong>。请处理后重测。</p>`).join("")}
     ${s.lan ? `<p class="warn">⚠ 这次两台设备在同一个网络里，结果偏乐观。请让外面那台换成 4G/5G 再测一次。</p>` : ""}
     ${s.hidden ? `<p class="warn">⚠ 测试期间有一台的页面切到过后台或锁屏，结果可能偏低，建议两台都保持亮屏重测一次。</p>` : ""}
     <div class="hint">家里宽带往外最高稳定码率</div>
@@ -780,10 +849,59 @@ function showResult(raw) {
       <div>家里出口 IP</div><div>${esc(maskIp(s.nat.ip))}</div>
     </div>
     <p class="hint">在 4G/5G 信号一般的地方，浏览器测速受自身拥塞控制影响，结果可能比 PS5 实际能跑的略保守。</p>
+    <div class="card" style="margin:14px 0">
+      <h2>和 PS5 自己的测速对一下（推荐）</h2>
+      <p class="hint">上面是用家里那台设备代替 PS5 测的。PS5 如果插着网线、走了旁路由或开了加速器，两边的路就不一样。在 PS5 上进入：设置 → 网络 → 连接状态 → 测试互联网连接，把结果填在这里：</p>
+      <div class="form">
+        <label for="ps5-nat">NAT 类型</label>
+        <select id="ps5-nat"><option value="">没测 / 不确定</option><option value="1">类型 1</option><option value="2">类型 2</option><option value="3">类型 3</option></select>
+        <label for="ps5-up">上传速度</label>
+        <span><input id="ps5-up" type="number" inputmode="decimal" min="0" step="0.1" placeholder="例如 18.5"> Mbps</span>
+        <label for="ps5-link">PS5 连网方式</label>
+        <select id="ps5-link"><option value="">不确定</option><option value="wire">插网线</option><option value="wifi">Wi‑Fi</option></select>
+      </div>
+      <div id="ps5-verdict"></div>
+    </div>
     <textarea id="report" readonly></textarea>
     <div class="btns"><button id="copy-report">复制结果</button><button class="ghost" onclick="location.reload()">重新测试</button></div>`;
   $("report").value = report;
   $("copy-report").onclick = e => copy("report", e.target);
+  const update = () => {
+    const {items, lines} = ps5Compare(s);
+    $("ps5-verdict").innerHTML = items.map(([cls, html]) => `<div class="note ${cls}">${html}</div>`).join("");
+    $("report").value = report + (lines.length ? "\n" + lines.join("\n") : "");
+  };
+  ["ps5-nat", "ps5-up", "ps5-link"].forEach(id => $(id).addEventListener("input", update));
+}
+
+// 用 PS5 自带测速核对：PS5 的上行和 NAT 才是真正走串流的那条路
+function ps5Compare(s) {
+  const nat = $("ps5-nat").value, link = $("ps5-link").value;
+  const up = parseFloat($("ps5-up").value);
+  const items = [], lines = [];
+  if (nat) {
+    lines.push(`PS5 自测 NAT：类型 ${nat}`);
+    if (nat === "3") items.push(["bad", "<strong>PS5 是 NAT 类型 3</strong>：外面很难直接连进 PS5，就算本页打洞成功了，远程串流也可能连不上。常见原因有三个：PS5 前面多套了一层路由（二级路由、光猫没改桥接），PS5 的网关设成了旁路由，或者开着主机加速器。先把这个解决掉，再谈画质。"]);
+    else if (s.nat.code === "sym" || s.nat.code === "none" || s.nat.code === "multiip")
+      items.push(["ok", `PS5 是 NAT 类型 ${nat}，条件比家里这台测出来的好。打洞能不能成，以 PS5 为准。`]);
+    else items.push(["ok", `PS5 是 NAT 类型 ${nat}，和本页结论一致 ✓`]);
+  }
+  if (up > 0) {
+    lines.push(`PS5 自测上传：${up} Mbps`);
+    if (s.maxStable > 0 && up < s.maxStable * 0.9) {
+      const a = advice(up);
+      lines.push(`以 PS5 为准的建议：${a.level}${a.kbps ? `，码率 ${a.kbps} kbps` : ""}`);
+      items.push(["warn", `PS5 自己测的上传只有 <strong>${up} Mbps</strong>，比本页测到的 ${s.maxStable} Mbps 低，说明 PS5 走的路更窄，可能是 Wi‑Fi 信号差、走了旁路由或加速器，也可能是限速。<strong>以 PS5 为准</strong>：${esc(a.level)}。${esc(a.tip)}`]);
+    } else if (s.maxStable > 0 && up >= s.maxStable * 1.5 && s.maxStable < 30) {
+      items.push(["ok", `PS5 上传有 ${up} Mbps，比本页测到的高。瓶颈可能在家里这台（比如 Wi‑Fi），也可能在外面那台的网络，所以本页结果偏保守，按本页设置不会卡。想测得更准，可以拿插网线的电脑当家里那台重测。`]);
+    } else if (s.maxStable > 0) items.push(["ok", "PS5 上传和本页结果基本一致 ✓"]);
+    items.push(["", '<span class="hint">PS5 自带测速连的是索尼的服务器，数值只能参考；NAT 类型比较可靠。</span>']);
+  }
+  if (link === "wifi") {
+    lines.push("PS5 连网方式：Wi‑Fi");
+    items.push(["warn", "PS5 用的是 Wi‑Fi：串流画面要先经过 Wi‑Fi 才能发出去，比本页更容易卡。能插网线就插网线。"]);
+  } else if (link === "wire") lines.push("PS5 连网方式：网线");
+  return {items, lines};
 }
 
 function stopAll() {
